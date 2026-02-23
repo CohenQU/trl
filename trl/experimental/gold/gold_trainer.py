@@ -1289,7 +1289,6 @@ class GOLDTrainer(SFTTrainer):
                 if isinstance(dataset, Dataset):  # `IterableDataset.map` does not support `desc`
                     map_kwargs["desc"] = f"Truncating {dataset_name} dataset"
                 dataset = truncate_dataset(dataset, args.max_length, map_kwargs)
-
             if args.use_liger_kernel:
                 required_columns = {
                     "input_ids",
@@ -1299,6 +1298,7 @@ class GOLDTrainer(SFTTrainer):
                     "assistant_masks",
                     "original_prompt_text",
                     "original_completion_text",
+                    "messages",
                 }
                 dataset = dataset.select_columns(required_columns.intersection(dataset.column_names))
 
@@ -1475,27 +1475,45 @@ class GOLDTrainer(SFTTrainer):
                 # Release full outputs to free memory
                 del student_outputs, teacher_outputs
 
+                # Flatten to (batch_size * seq_len, hidden_size) so liger_jsd_loss chunks
+                # on the token dimension (shape[0]) rather than the batch dimension.
+                # Without this, num_chunks = max(1, batch_size // 1024) = 1, meaning the
+                # full [batch_size, seq_len, vocab_size] logit tensor is materialised at once.
+                student_hidden = student_hidden.reshape(-1, student_hidden.shape[-1])
+                teacher_hidden = teacher_hidden.reshape(-1, teacher_hidden.shape[-1])
+
                 # labels mask and labels (shifted)
                 labels_mask = inputs["labels"] != -100
                 masked_input_ids = torch.where(
                     labels_mask, inputs["input_ids"], torch.full_like(inputs["input_ids"], -100)
                 )
-                true_labels = masked_input_ids[:, 1:].contiguous()
+                true_labels = masked_input_ids[:, 1:].contiguous().reshape(-1)
 
                 # heads
                 student_head = unwrapped_student.get_output_embeddings()
                 teacher_head = unwrapped_teacher.get_output_embeddings()
 
                 # liger fused jsd loss
-                loss = self.liger_jsd_loss(
-                    student_input=student_hidden,
-                    student_weight=student_head.weight,
-                    teacher_input=teacher_hidden,
-                    teacher_weight=teacher_head.weight,
-                    true_labels=true_labels,
-                    student_bias=getattr(student_head, "bias", None),
-                    teacher_bias=getattr(teacher_head, "bias", None),
-                )
+                gather_ctx = nullcontext()
+                if self.is_deepspeed_enabled:
+                    deepspeed_plugin = getattr(self.accelerator.state, "deepspeed_plugin", None)
+                    if deepspeed_plugin is not None and getattr(deepspeed_plugin, "zero_stage", None) == 3:
+                        import deepspeed
+                        gather_ctx = deepspeed.zero.GatheredParameters(
+                            [student_head.weight, teacher_head.weight],
+                            modifier_rank=None,
+                        )
+
+                with gather_ctx:
+                    loss = self.liger_jsd_loss(
+                        student_input=student_hidden,
+                        student_weight=student_head.weight,
+                        teacher_input=teacher_hidden,
+                        teacher_weight=teacher_head.weight,
+                        true_labels=true_labels,
+                        student_bias=getattr(student_head, "bias", None),
+                        teacher_bias=getattr(teacher_head, "bias", None),
+                    )
 
                 # Release hidden states after loss computation
                 del student_hidden, teacher_hidden, true_labels
